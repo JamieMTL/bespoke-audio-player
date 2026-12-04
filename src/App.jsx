@@ -94,6 +94,11 @@ const Icon = ({ name, className = 'w-5 h-5' }) => {
     refresh: (
       <path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" />
     ),
+    arrow_drop_down: <path d="M7 10l5 5 5-5z" />,
+    filter_list: <path d="M10 18h4v-2h-4v2zM3 6v2h18V6H3zm3 7h12v-2H6v2z" />,
+    subdirectory_arrow_right: (
+      <path d="M19 15l-6 6-1.42-1.42L15.17 16H4V4h2v10h9.17l-3.59-3.58L13 9l6 6z" />
+    ),
   };
 
   return (
@@ -169,6 +174,49 @@ const renderFormattedLine = (line) => {
   });
 };
 
+function buildGenreTree(songs) {
+  const rootMap = new Map();
+  let uncategorizedCount = 0;
+
+  songs.forEach((song) => {
+    const path = song.folderPath || [];
+    if (path.length === 0) {
+      uncategorizedCount += 1;
+      return;
+    }
+    const parentName = path[0];
+    if (!rootMap.has(parentName)) {
+      rootMap.set(parentName, {
+        name: parentName,
+        totalCount: 0,
+        children: new Map(),
+      });
+    }
+    const parentNode = rootMap.get(parentName);
+    parentNode.totalCount += 1;
+
+    if (path.length > 1) {
+      const childLabel = path.slice(1).join(' / ');
+      parentNode.children.set(
+        childLabel,
+        (parentNode.children.get(childLabel) || 0) + 1
+      );
+    }
+  });
+
+  const parents = Array.from(rootMap.values())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((p) => ({
+      name: p.name,
+      totalCount: p.totalCount,
+      children: Array.from(p.children.entries())
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([name, count]) => ({ name, count })),
+    }));
+
+  return { parents, uncategorizedCount };
+}
+
 // ============================================================================
 // MAIN APPLICATION
 // ============================================================================
@@ -194,7 +242,10 @@ export default function App() {
   // Navigation & Filter State
   const [activeNav, setActiveNav] = useState('all'); // 'all' | 'featured' | 'mine'
   const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
-  const [selectedGenre, setSelectedGenre] = useState('All');
+  // selectedPath: [] (All) | ['Uncategorized'] | [parent] | [parent, child]
+  const [selectedPath, setSelectedPath] = useState([]);
+  const [genreDropdownOpen, setGenreDropdownOpen] = useState(false);
+  const [genreSearch, setGenreSearch] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Playback State
@@ -220,6 +271,7 @@ export default function App() {
   const mediaRef = useRef(null);
   const shouldAutoPlayRef = useRef(false);
   const googleBtnRef = useRef(null);
+  const genreDropdownRef = useRef(null);
 
   const isAdmin = Boolean(currentUser?.isAdmin);
 
@@ -232,6 +284,20 @@ export default function App() {
     const t = setTimeout(() => setSnackbar(null), 3500);
     return () => clearTimeout(t);
   }, [snackbar]);
+
+  // Close genre dropdown on outside click (desktop)
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (
+        genreDropdownRef.current &&
+        !genreDropdownRef.current.contains(e.target)
+      ) {
+        setGenreDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   // --------------------------------------------------------------------------
   // GATEKEEPER API HELPER (Uses text/plain to avoid Apps Script CORS preflight)
@@ -366,39 +432,69 @@ export default function App() {
   };
 
   // --------------------------------------------------------------------------
-  // NESTED GENRE ROLL-UP & SEARCH FILTERING
+  // HIERARCHICAL GENRE TREE (MODE 1) & SEARCH FILTERING
   // --------------------------------------------------------------------------
-  const genreOptions = useMemo(() => {
-    const hierarchy = [];
-    const seen = new Set();
+  const genreTree = useMemo(() => buildGenreTree(songs), [songs]);
 
-    songs.forEach((s) => {
-      (s.folderPath || []).forEach((folder, idx) => {
-        if (!seen.has(folder)) {
-          seen.add(folder);
-          hierarchy.push({ label: folder, depth: idx });
+  const activeParentName =
+    selectedPath.length > 0 ? selectedPath[0] : null;
+  const activeChildName =
+    selectedPath.length > 1 ? selectedPath[1] : null;
+
+  const activeParentNode = useMemo(() => {
+    if (!activeParentName || activeParentName === 'Uncategorized') {
+      return null;
+    }
+    return genreTree.parents.find((p) => p.name === activeParentName) || null;
+  }, [genreTree, activeParentName]);
+
+  const filteredTreeParents = useMemo(() => {
+    const q = genreSearch.trim().toLowerCase();
+    if (!q) return genreTree.parents;
+    return genreTree.parents
+      .map((p) => {
+        const parentMatches = p.name.toLowerCase().includes(q);
+        const matchingChildren = p.children.filter((c) =>
+          c.name.toLowerCase().includes(q)
+        );
+        if (parentMatches) return p;
+        if (matchingChildren.length > 0) {
+          return { ...p, children: matchingChildren };
         }
-      });
-    });
+        return null;
+      })
+      .filter(Boolean);
+  }, [genreTree, genreSearch]);
 
-    const hasUncategorized = songs.some(
-      (s) => !s.folderPath || s.folderPath.length === 0
-    );
-    return [
-      { label: 'All', depth: 0 },
-      ...hierarchy,
-      ...(hasUncategorized ? [{ label: 'Uncategorized', depth: 0 }] : []),
-    ];
-  }, [songs]);
+  const selectGenrePath = (path) => {
+    setSelectedPath(path);
+    setGenreDropdownOpen(false);
+    setGenreSearch('');
+  };
+
+  const getDropdownChipLabel = () => {
+    if (selectedPath.length === 0) {
+      return `Genre: All (${songs.length})`;
+    }
+    if (selectedPath.length === 1) {
+      return selectedPath[0];
+    }
+    return `${selectedPath[0]} › ${selectedPath[1]}`;
+  };
 
   const filteredAllSongs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return songs.filter((song) => {
       const path = song.folderPath || [];
-      if (selectedGenre !== 'All') {
-        if (selectedGenre === 'Uncategorized') {
+      if (selectedPath.length === 1) {
+        if (selectedPath[0] === 'Uncategorized') {
           if (path.length > 0) return false;
-        } else if (!path.includes(selectedGenre)) {
+        } else if (path[0] !== selectedPath[0]) {
+          return false;
+        }
+      } else if (selectedPath.length === 2) {
+        const childLabel = path.slice(1).join(' / ');
+        if (path[0] !== selectedPath[0] || childLabel !== selectedPath[1]) {
           return false;
         }
       }
@@ -416,7 +512,7 @@ export default function App() {
 
       return haystack.includes(q);
     });
-  }, [songs, selectedGenre, searchQuery]);
+  }, [songs, selectedPath, searchQuery]);
 
   const featuredPlaylists = useMemo(
     () => playlists.filter((p) => p.isFeatured),
@@ -611,7 +707,6 @@ export default function App() {
   const handleToggleFeatured = async (playlistId) => {
     if (!isAdmin) return;
     const prevList = playlists;
-    const target = playlists.find((p) => p.id === playlistId);
     setPlaylists((prev) =>
       prev.map((pl) =>
         pl.id === playlistId ? { ...pl, isFeatured: !pl.isFeatured } : pl
@@ -1152,31 +1247,278 @@ export default function App() {
               </div>
             ) : (
               <>
-                {/* GENRE FILTER CHIPS */}
+                {/* MODE 1 GENRE FILTER: M3 DROPDOWN CHIP + CASCADING SUB-GENRES */}
                 {activeNav === 'all' && !selectedPlaylistId && (
-                  <div className="flex items-center gap-2 overflow-x-auto py-2 no-scrollbar">
-                    {genreOptions.map((g) => {
-                      const selected = selectedGenre === g.label;
-                      return (
+                  <div className="py-2 relative" ref={genreDropdownRef}>
+                    {/* Tier 1: Compact M3 Dropdown Filter Chip */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={() => setGenreDropdownOpen((o) => !o)}
+                        className={`inline-flex items-center gap-2 pl-3 pr-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer max-w-full ${
+                          selectedPath.length > 0
+                            ? 'bg-[#D3E8D4] border-[#146C2E]/35 text-[#072711]'
+                            : 'bg-white border-[#C1C9BE] text-[#181D18] hover:bg-[#EBF1E6]'
+                        }`}
+                      >
+                        <Icon
+                          name={
+                            selectedPath.length > 0 ? 'check' : 'filter_list'
+                          }
+                          className="w-4 h-4 text-[#146C2E] shrink-0"
+                        />
+                        <span className="truncate">
+                          {getDropdownChipLabel()}
+                        </span>
+                        <Icon
+                          name="arrow_drop_down"
+                          className="w-5 h-5 shrink-0"
+                        />
+                      </button>
+
+                      {selectedPath.length > 0 && (
                         <button
-                          key={g.label}
-                          onClick={() => setSelectedGenre(g.label)}
-                          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer border ${
-                            selected
-                              ? 'bg-[#D3E8D4] border-[#146C2E]/30 text-[#072711]'
-                              : 'bg-white border-[#C1C9BE] text-[#414940] hover:bg-[#EBF1E6]'
-                          }`}
+                          onClick={() => selectGenrePath([])}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EBF1E6] hover:bg-[#DDE5D9] text-xs font-medium text-[#414940] cursor-pointer transition"
                         >
-                          {selected && (
-                            <Icon name="check" className="w-3.5 h-3.5" />
-                          )}
-                          {g.depth > 0 && (
-                            <span className="opacity-50 text-[10px]">↳</span>
-                          )}
-                          <span>{g.label}</span>
+                          <Icon name="close" className="w-3.5 h-3.5" />
+                          <span>Reset</span>
                         </button>
-                      );
-                    })}
+                      )}
+                    </div>
+
+                    {/* Tier 2: Cascading Sub-Genre Chips (Indented Hierarchy) */}
+                    {activeParentNode &&
+                      activeParentNode.children.length > 0 && (
+                        <div className="mt-2 ml-3 pl-3 border-l-2 border-[#146C2E]/35 flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2D6A4F] mr-1">
+                            <Icon
+                              name="subdirectory_arrow_right"
+                              className="w-3.5 h-3.5"
+                            />
+                            Sub-genres:
+                          </span>
+
+                          <button
+                            onClick={() =>
+                              selectGenrePath([activeParentNode.name])
+                            }
+                            className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium transition cursor-pointer ${
+                              !activeChildName
+                                ? 'bg-[#146C2E] text-white shadow-xs'
+                                : 'bg-[#EBF1E6] hover:bg-[#D3E8D4] text-[#263327]'
+                            }`}
+                          >
+                            {!activeChildName && (
+                              <Icon name="check" className="w-3 h-3" />
+                            )}
+                            <span>All ({activeParentNode.totalCount})</span>
+                          </button>
+
+                          {activeParentNode.children.map((child) => {
+                            const isChildSelected =
+                              activeChildName === child.name;
+                            return (
+                              <button
+                                key={child.name}
+                                onClick={() =>
+                                  selectGenrePath([
+                                    activeParentNode.name,
+                                    child.name,
+                                  ])
+                                }
+                                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition cursor-pointer max-w-full ${
+                                  isChildSelected
+                                    ? 'bg-[#146C2E] text-white shadow-xs'
+                                    : 'bg-[#EBF1E6] hover:bg-[#D3E8D4] text-[#263327]'
+                                }`}
+                              >
+                                {isChildSelected && (
+                                  <Icon
+                                    name="check"
+                                    className="w-3 h-3 shrink-0"
+                                  />
+                                )}
+                                <span className="truncate">{child.name}</span>
+                                <span
+                                  className={`text-[10px] shrink-0 ${
+                                    isChildSelected
+                                      ? 'text-[#C4EED0]'
+                                      : 'text-[#5B6359]'
+                                  }`}
+                                >
+                                  ({child.count})
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                    {/* M3 Menu Popover (Desktop) / Modal Bottom Sheet (Mobile) */}
+                    {genreDropdownOpen && (
+                      <div
+                        className="fixed inset-0 z-50 bg-black/40 flex items-end md:block md:bg-transparent md:inset-auto md:absolute md:left-0 md:top-11 md:w-[460px] md:max-w-[calc(100vw-2rem)]"
+                        onClick={(e) => {
+                          if (e.target === e.currentTarget) {
+                            setGenreDropdownOpen(false);
+                          }
+                        }}
+                      >
+                        <div className="w-full rounded-t-[28px] max-h-[75vh] p-4 md:rounded-2xl md:max-h-[420px] md:p-3 bg-white border border-[#DDE5D9] shadow-xl flex flex-col overflow-hidden">
+                          <div className="flex items-center justify-between mb-2 px-1">
+                            <span className="text-xs font-semibold text-[#181D18]">
+                              Select Genre or Sub-Genre
+                            </span>
+                            <button
+                              onClick={() => setGenreDropdownOpen(false)}
+                              className="p-1 rounded-full hover:bg-[#EBF1E6] cursor-pointer"
+                            >
+                              <Icon name="close" className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          <div className="bg-[#F1F6EC] rounded-full px-3 py-1.5 flex items-center gap-2 mb-2 border border-[#DDE5D9]">
+                            <Icon
+                              name="search"
+                              className="w-4 h-4 text-[#5B6359] shrink-0"
+                            />
+                            <input
+                              type="text"
+                              autoFocus
+                              value={genreSearch}
+                              onChange={(e) => setGenreSearch(e.target.value)}
+                              placeholder="Type to filter genres..."
+                              className="w-full bg-transparent text-xs focus:outline-none select-text"
+                            />
+                            {genreSearch && (
+                              <button
+                                onClick={() => setGenreSearch('')}
+                                className="p-0.5 rounded-full hover:bg-[#DDE5D9] cursor-pointer"
+                              >
+                                <Icon name="close" className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="overflow-y-auto space-y-0.5 pr-1">
+                            {!genreSearch.trim() && (
+                              <button
+                                onClick={() => selectGenrePath([])}
+                                className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium cursor-pointer transition ${
+                                  selectedPath.length === 0
+                                    ? 'bg-[#C4EED0] text-[#072711]'
+                                    : 'hover:bg-[#F1F6EC] text-[#181D18]'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2">
+                                  {selectedPath.length === 0 && (
+                                    <Icon name="check" className="w-3.5 h-3.5" />
+                                  )}
+                                  All Music
+                                </span>
+                                <span className="text-[11px] opacity-70">
+                                  {songs.length}
+                                </span>
+                              </button>
+                            )}
+
+                            {filteredTreeParents.map((parent) => {
+                              const isParentActive =
+                                activeParentName === parent.name &&
+                                !activeChildName;
+                              return (
+                                <div key={parent.name} className="pt-0.5">
+                                  <button
+                                    onClick={() =>
+                                      selectGenrePath([parent.name])
+                                    }
+                                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left cursor-pointer transition ${
+                                      isParentActive
+                                        ? 'bg-[#C4EED0] text-[#072711]'
+                                        : 'hover:bg-[#F1F6EC] text-[#181D18]'
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <Icon
+                                        name={
+                                          isParentActive ? 'check' : 'folder'
+                                        }
+                                        className="w-3.5 h-3.5 text-[#146C2E] shrink-0"
+                                      />
+                                      <span className="truncate">
+                                        {parent.name}
+                                      </span>
+                                    </span>
+                                    <span className="text-[11px] opacity-70 shrink-0">
+                                      {parent.totalCount}
+                                    </span>
+                                  </button>
+
+                                  {parent.children.length > 0 && (
+                                    <div className="ml-5 pl-2.5 border-l-2 border-[#D3E8D4] my-0.5 space-y-0.5">
+                                      {parent.children.map((child) => {
+                                        const isChildActive =
+                                          activeParentName === parent.name &&
+                                          activeChildName === child.name;
+                                        return (
+                                          <button
+                                            key={child.name}
+                                            onClick={() =>
+                                              selectGenrePath([
+                                                parent.name,
+                                                child.name,
+                                              ])
+                                            }
+                                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11px] text-left cursor-pointer transition ${
+                                              isChildActive
+                                                ? 'bg-[#146C2E] text-white font-medium'
+                                                : 'hover:bg-[#F1F6EC] text-[#414940]'
+                                            }`}
+                                          >
+                                            <span className="truncate">
+                                              {child.name}
+                                            </span>
+                                            <span className="text-[10px] opacity-75 shrink-0">
+                                              {child.count}
+                                            </span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+
+                            {genreTree.uncategorizedCount > 0 &&
+                              !genreSearch.trim() && (
+                                <button
+                                  onClick={() =>
+                                    selectGenrePath(['Uncategorized'])
+                                  }
+                                  className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium cursor-pointer transition ${
+                                    activeParentName === 'Uncategorized'
+                                      ? 'bg-[#C4EED0] text-[#072711]'
+                                      : 'hover:bg-[#F1F6EC] text-[#181D18]'
+                                  }`}
+                                >
+                                  <span>Uncategorized</span>
+                                  <span className="text-[11px] opacity-70">
+                                    {genreTree.uncategorizedCount}
+                                  </span>
+                                </button>
+                              )}
+
+                            {filteredTreeParents.length === 0 &&
+                              genreSearch.trim() && (
+                                <p className="py-6 text-center text-xs text-[#5B6359]">
+                                  No genres match &ldquo;{genreSearch}&rdquo;.
+                                </p>
+                              )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1502,15 +1844,17 @@ export default function App() {
 
                     {/* TRACK LIST */}
                     <div className="bg-white rounded-[24px] border border-[#DDE5D9] p-4">
-                      <div className="flex items-center justify-between px-2 mb-3">
-                        <h3 className="text-sm font-semibold text-[#181D18]">
+                      <div className="flex items-center justify-between px-2 mb-3 gap-2">
+                        <h3 className="text-sm font-semibold text-[#181D18] shrink-0">
                           {activePlaylist
                             ? `Playlist Tracks (${displayedSongs.length})`
-                            : `Library (${displayedSongs.length} tracks)`}
+                            : `Library (${displayedSongs.length} ${
+                                displayedSongs.length === 1 ? 'track' : 'tracks'
+                              })`}
                         </h3>
-                        {selectedGenre !== 'All' && !activePlaylist && (
-                          <span className="text-[11px] text-[#5B6359]">
-                            Filtered: {selectedGenre}
+                        {selectedPath.length > 0 && !activePlaylist && (
+                          <span className="text-[11px] text-[#146C2E] font-medium truncate">
+                            {selectedPath.join(' › ')}
                           </span>
                         )}
                       </div>
