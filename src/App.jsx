@@ -128,14 +128,10 @@ const driveMediaUrl = (fileId) =>
     fileId
   )}?alt=media&key=${encodeURIComponent(DRIVE_API_KEY)}`;
 
-const getArtworkMimeType = (filename = '') => {
-  const lower = String(filename).toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  return undefined;
-};
+const driveThumbnailUrl = (fileId, width = 200) =>
+  `https://drive.google.com/thumbnail?id=${encodeURIComponent(
+    fileId
+  )}&sz=w${width}`;
 
 let cachedFallbackArtworkUrl = null;
 const getFallbackArtworkUrl = () => {
@@ -327,6 +323,12 @@ export default function App() {
 
   const showToast = useCallback((message) => {
     setSnackbar({ id: Date.now(), message });
+  }, []);
+
+  const markPhotoFailed = useCallback((songId) => {
+    setFailedPhotoIds((prev) =>
+      prev[songId] ? prev : { ...prev, [songId]: true }
+    );
   }, []);
 
   useEffect(() => {
@@ -874,15 +876,12 @@ export default function App() {
         currentSong.type === 'mp3' &&
         currentSong.photoFileId &&
         !failedPhotoIds[currentSong.id]
-          ? driveMediaUrl(currentSong.photoFileId)
+          ? driveThumbnailUrl(currentSong.photoFileId, 512)
           : '';
-      const mimeType = photoUrl
-        ? getArtworkMimeType(currentSong.photoFileName)
-        : undefined;
       const fallbackUrl = !photoUrl ? getFallbackArtworkUrl() : '';
 
       const artwork = photoUrl
-        ? [{ src: photoUrl, ...(mimeType ? { type: mimeType } : {}) }]
+        ? [{ src: photoUrl }]
         : fallbackUrl
         ? [{ src: fallbackUrl, sizes: '256x256', type: 'image/png' }]
         : [];
@@ -1019,6 +1018,7 @@ export default function App() {
     try {
       const data = await callGatekeeper('refreshLibrary');
       setSongs(data.songs || []);
+      setFailedPhotoIds({});
       showToast(`Library synced (${(data.songs || []).length} tracks found)`);
     } catch (err) {
       showToast(err.message);
@@ -1575,8 +1575,17 @@ export default function App() {
                                 {firstSong?.photoFileId &&
                                 !failedPhotoIds[firstSong.id] ? (
                                   <img
-                                    src={driveMediaUrl(firstSong.photoFileId)}
+                                    src={driveThumbnailUrl(
+                                      firstSong.photoFileId,
+                                      160
+                                    )}
                                     alt=""
+                                    loading="lazy"
+                                    decoding="async"
+                                    referrerPolicy="no-referrer"
+                                    onError={() =>
+                                      markPhotoFailed(firstSong.id)
+                                    }
                                     className="w-full h-full object-cover"
                                   />
                                 ) : (
@@ -2083,14 +2092,14 @@ export default function App() {
                           {showPhoto ? (
                             <div className="p-5 bg-gradient-to-br from-[#F1F6EC] to-white flex flex-col sm:flex-row items-center gap-5">
                               <img
-                                src={driveMediaUrl(currentSong.photoFileId)}
+                                src={driveThumbnailUrl(
+                                  currentSong.photoFileId,
+                                  600
+                                )}
                                 alt={getSongTitle(currentSong)}
-                                onError={() =>
-                                  setFailedPhotoIds((prev) => ({
-                                    ...prev,
-                                    [currentSong.id]: true,
-                                  }))
-                                }
+                                decoding="async"
+                                referrerPolicy="no-referrer"
+                                onError={() => markPhotoFailed(currentSong.id)}
                                 className="w-40 h-40 sm:w-44 sm:h-44 rounded-[20px] object-cover shadow-md border border-[#DDE5D9] shrink-0"
                               />
                               <div className="flex-1 min-w-0 text-center sm:text-left">
@@ -2274,8 +2283,15 @@ export default function App() {
                                 <div className="w-11 h-11 rounded-xl bg-[#EBF1E6] flex items-center justify-center overflow-hidden shrink-0 relative">
                                   {rowHasPhoto ? (
                                     <img
-                                      src={driveMediaUrl(song.photoFileId)}
+                                      src={driveThumbnailUrl(
+                                        song.photoFileId,
+                                        160
+                                      )}
                                       alt=""
+                                      loading="lazy"
+                                      decoding="async"
+                                      referrerPolicy="no-referrer"
+                                      onError={() => markPhotoFailed(song.id)}
                                       className="w-full h-full object-cover"
                                     />
                                   ) : (
@@ -2526,8 +2542,11 @@ export default function App() {
             <div className="w-10 h-10 rounded-xl bg-[#C4EED0] text-[#072711] flex items-center justify-center overflow-hidden shrink-0">
               {showPhoto ? (
                 <img
-                  src={driveMediaUrl(currentSong.photoFileId)}
+                  src={driveThumbnailUrl(currentSong.photoFileId, 160)}
                   alt=""
+                  decoding="async"
+                  referrerPolicy="no-referrer"
+                  onError={() => markPhotoFailed(currentSong.id)}
                   className="w-full h-full object-cover"
                 />
               ) : (
