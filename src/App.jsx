@@ -1,4 +1,11 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useCallback,
+} from 'react';
 
 // ============================================================================
 // LIVE CONFIGURATION
@@ -120,6 +127,47 @@ const driveMediaUrl = (fileId) =>
   `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
     fileId
   )}?alt=media&key=${encodeURIComponent(DRIVE_API_KEY)}`;
+
+const getArtworkMimeType = (filename = '') => {
+  const lower = String(filename).toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  return undefined;
+};
+
+let cachedFallbackArtworkUrl = null;
+const getFallbackArtworkUrl = () => {
+  if (cachedFallbackArtworkUrl !== null) return cachedFallbackArtworkUrl;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      cachedFallbackArtworkUrl = '';
+      return '';
+    }
+    ctx.fillStyle = '#C4EED0';
+    ctx.fillRect(0, 0, 256, 256);
+    ctx.fillStyle = '#95D5B2';
+    ctx.beginPath();
+    ctx.arc(210, 46, 72, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#146C2E';
+    ctx.beginPath();
+    ctx.arc(104, 178, 28, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(118, 66, 14, 112);
+    ctx.fillRect(118, 66, 56, 22);
+    cachedFallbackArtworkUrl = canvas.toDataURL('image/png');
+    return cachedFallbackArtworkUrl;
+  } catch {
+    cachedFallbackArtworkUrl = '';
+    return '';
+  }
+};
 
 const formatTime = (sec) => {
   if (!sec || !Number.isFinite(sec)) return '0:00';
@@ -268,10 +316,12 @@ export default function App() {
   const [gcModalOpen, setGcModalOpen] = useState(false);
   const [snackbar, setSnackbar] = useState(null);
 
-  const mediaRef = useRef(null);
+  const audioRef = useRef(null);
+  const videoRef = useRef(null);
   const shouldAutoPlayRef = useRef(false);
   const googleBtnRef = useRef(null);
   const genreDropdownRef = useRef(null);
+  const mediaActionsRef = useRef({});
 
   const isAdmin = Boolean(currentUser?.isAdmin);
 
@@ -418,8 +468,14 @@ export default function App() {
   }, [idToken]);
 
   const handleSignOut = () => {
-    if (mediaRef.current) {
-      mediaRef.current.pause();
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      audioRef.current.dataset.songId = '';
+      audioRef.current.load();
+    }
+    if (videoRef.current) {
+      videoRef.current.pause();
     }
     window.google?.accounts?.id?.disableAutoSelect();
     sessionStorage.removeItem(SESSION_TOKEN_KEY);
@@ -570,107 +626,390 @@ export default function App() {
       isAdmin);
 
   // --------------------------------------------------------------------------
-  // REAL AUDIO / VIDEO PLAYBACK ENGINE
+  // REAL AUDIO / VIDEO PLAYBACK ENGINE + MEDIA SESSION API
   // --------------------------------------------------------------------------
-  useEffect(() => {
-    const el = mediaRef.current;
-    if (!el) return;
-    el.muted = isMuted;
-    el.volume = isMuted ? 0 : volume;
-  }, [volume, isMuted, currentSong?.id]);
+  const getActiveMediaEl = useCallback(
+    () => (currentSong?.type === 'mp4' ? videoRef.current : audioRef.current),
+    [currentSong?.type]
+  );
 
-  const togglePlayPause = () => {
-    const el = mediaRef.current;
-    if (!el || !currentSong) return;
-    if (el.paused) {
-      el.play().catch(() => {
-        showToast('Unable to start playback. Check Drive file sharing.');
-      });
-    } else {
-      el.pause();
-    }
-  };
-
-  const handleSelectSong = (song) => {
-    if (!song) return;
-    if (currentSong && song.id === currentSong.id) {
-      togglePlayPause();
+  const syncMediaPositionState = useCallback((el) => {
+    if (
+      !('mediaSession' in navigator) ||
+      typeof navigator.mediaSession.setPositionState !== 'function' ||
+      !el
+    ) {
       return;
     }
-    shouldAutoPlayRef.current = true;
-    setCurrentTime(0);
-    setDuration(0);
-    setCurrentSongId(song.id);
-  };
+    const dur = el.duration;
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    const pos = Math.min(Math.max(0, el.currentTime || 0), dur);
+    const rate =
+      Number.isFinite(el.playbackRate) && el.playbackRate > 0
+        ? el.playbackRate
+        : 1;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: rate,
+        position: pos,
+      });
+    } catch {
+      // Ignore unsupported states
+    }
+  }, []);
 
-  const handleNext = (fromEnded = false) => {
-    const queue = displayedSongs.length > 0 ? displayedSongs : songs;
-    if (queue.length === 0 || !currentSong) return;
+  useEffect(() => {
+    [audioRef.current, videoRef.current].forEach((el) => {
+      if (!el) return;
+      el.muted = isMuted;
+      el.volume = isMuted ? 0 : volume;
+    });
+  }, [volume, isMuted, currentSong?.id, currentSong?.type]);
 
-    if (fromEnded && repeatMode === 'one') {
-      const el = mediaRef.current;
-      if (el) {
-        el.currentTime = 0;
-        el.play().catch(() => {});
+  // Keep a single persistent <audio> element synchronized for .mp3 tracks
+  // (avoids remounting DOM nodes so Android Chrome preserves background playback)
+  useLayoutEffect(() => {
+    const audioEl = audioRef.current;
+    if (!audioEl) return;
+
+    if (!currentSong || currentSong.type !== 'mp3') {
+      if (audioEl.getAttribute('src')) {
+        audioEl.pause();
+        audioEl.removeAttribute('src');
+        audioEl.dataset.songId = '';
+        audioEl.load();
       }
       return;
     }
 
-    if (shuffle && queue.length > 1) {
-      const candidates = queue.filter((s) => s.id !== currentSong.id);
-      const randomSong =
-        candidates[Math.floor(Math.random() * candidates.length)];
-      shouldAutoPlayRef.current = true;
-      setCurrentTime(0);
-      setDuration(0);
-      setCurrentSongId(randomSong.id);
-      return;
+    if (audioEl.dataset.songId !== currentSong.id) {
+      audioEl.dataset.songId = currentSong.id;
+      audioEl.src = driveMediaUrl(currentSong.id);
+      if (shouldAutoPlayRef.current) {
+        shouldAutoPlayRef.current = false;
+        audioEl.play().catch((err) => {
+          if (err?.name !== 'AbortError') {
+            showToast('Unable to start playback. Check Drive file sharing.');
+          }
+        });
+      }
     }
+  }, [currentSong?.id, currentSong?.type, showToast]);
 
-    const idx = queue.findIndex((s) => s.id === currentSong.id);
-    const nextIdx = idx + 1;
-    if (nextIdx < queue.length) {
-      shouldAutoPlayRef.current = true;
+  const activateSong = useCallback(
+    (song, autoPlay = true) => {
+      if (!song) return;
+      shouldAutoPlayRef.current = autoPlay;
       setCurrentTime(0);
       setDuration(0);
-      setCurrentSongId(queue[nextIdx].id);
-    } else if (repeatMode === 'all') {
-      shouldAutoPlayRef.current = true;
-      setCurrentTime(0);
-      setDuration(0);
-      setCurrentSongId(queue[0].id);
+      setCurrentSongId(song.id);
+
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.setPositionState();
+        } catch {}
+      }
+
+      if (song.type === 'mp3') {
+        if (videoRef.current && !videoRef.current.paused) {
+          videoRef.current.pause();
+        }
+        const audioEl = audioRef.current;
+        if (audioEl) {
+          audioEl.dataset.songId = song.id;
+          audioEl.src = driveMediaUrl(song.id);
+          audioEl.muted = isMuted;
+          audioEl.volume = isMuted ? 0 : volume;
+          if (autoPlay) {
+            shouldAutoPlayRef.current = false;
+            if ('mediaSession' in navigator) {
+              navigator.mediaSession.playbackState = 'playing';
+            }
+            const playPromise = audioEl.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+              playPromise.catch((err) => {
+                if (err?.name !== 'AbortError') {
+                  showToast(
+                    'Unable to start playback. Check Drive file sharing.'
+                  );
+                }
+              });
+            }
+          }
+        }
+      } else {
+        const audioEl = audioRef.current;
+        if (audioEl) {
+          audioEl.pause();
+          audioEl.removeAttribute('src');
+          audioEl.dataset.songId = '';
+          audioEl.load();
+        }
+      }
+    },
+    [isMuted, volume, showToast]
+  );
+
+  const togglePlayPause = useCallback(() => {
+    const el = getActiveMediaEl();
+    if (!el || !currentSong) return;
+    if (el.paused) {
+      el.play().catch((err) => {
+        if (err?.name !== 'AbortError') {
+          showToast('Unable to start playback. Check Drive file sharing.');
+        }
+      });
     } else {
-      setIsPlaying(false);
+      el.pause();
     }
-  };
+  }, [getActiveMediaEl, currentSong, showToast]);
 
-  const handlePrev = () => {
-    const el = mediaRef.current;
+  const handleSelectSong = useCallback(
+    (song) => {
+      if (!song) return;
+      if (currentSong && song.id === currentSong.id) {
+        togglePlayPause();
+        return;
+      }
+      activateSong(song, true);
+    },
+    [currentSong, togglePlayPause, activateSong]
+  );
+
+  const handleNext = useCallback(
+    (fromEnded = false) => {
+      const queue = displayedSongs.length > 0 ? displayedSongs : songs;
+      if (queue.length === 0 || !currentSong) return;
+
+      if (fromEnded && repeatMode === 'one') {
+        const el = getActiveMediaEl();
+        if (el) {
+          el.currentTime = 0;
+          el.play().catch(() => {});
+        }
+        return;
+      }
+
+      if (shuffle && queue.length > 1) {
+        const candidates = queue.filter((s) => s.id !== currentSong.id);
+        const randomSong =
+          candidates[Math.floor(Math.random() * candidates.length)];
+        activateSong(randomSong, true);
+        return;
+      }
+
+      const idx = queue.findIndex((s) => s.id === currentSong.id);
+      const nextIdx = idx + 1;
+      if (nextIdx < queue.length) {
+        activateSong(queue[nextIdx], true);
+      } else if (repeatMode === 'all') {
+        activateSong(queue[0], true);
+      } else {
+        setIsPlaying(false);
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.playbackState = 'paused';
+        }
+      }
+    },
+    [
+      displayedSongs,
+      songs,
+      currentSong,
+      repeatMode,
+      shuffle,
+      getActiveMediaEl,
+      activateSong,
+    ]
+  );
+
+  const handlePrev = useCallback(() => {
+    const el = getActiveMediaEl();
     if (el && el.currentTime > 4) {
       el.currentTime = 0;
       setCurrentTime(0);
+      syncMediaPositionState(el);
       return;
     }
     const queue = displayedSongs.length > 0 ? displayedSongs : songs;
     if (queue.length === 0 || !currentSong) return;
     const idx = queue.findIndex((s) => s.id === currentSong.id);
     const prevIdx = idx <= 0 ? queue.length - 1 : idx - 1;
-    shouldAutoPlayRef.current = true;
-    setCurrentTime(0);
-    setDuration(0);
-    setCurrentSongId(queue[prevIdx].id);
-  };
+    activateSong(queue[prevIdx], true);
+  }, [
+    getActiveMediaEl,
+    syncMediaPositionState,
+    displayedSongs,
+    songs,
+    currentSong,
+    activateSong,
+  ]);
 
   const handleMediaLoaded = (e) => {
     const el = e.currentTarget;
     el.muted = isMuted;
     el.volume = isMuted ? 0 : volume;
     setDuration(el.duration || 0);
+    syncMediaPositionState(el);
     if (shouldAutoPlayRef.current) {
       shouldAutoPlayRef.current = false;
       el.play().catch(() => {});
     }
   };
+
+  // Sync Media Session Metadata (title, artist, album, - photo artwork)
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+
+    if (!currentSong) {
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch {}
+      return;
+    }
+
+    if ('MediaMetadata' in window) {
+      const photoUrl =
+        currentSong.type === 'mp3' &&
+        currentSong.photoFileId &&
+        !failedPhotoIds[currentSong.id]
+          ? driveMediaUrl(currentSong.photoFileId)
+          : '';
+      const mimeType = photoUrl
+        ? getArtworkMimeType(currentSong.photoFileName)
+        : undefined;
+      const fallbackUrl = !photoUrl ? getFallbackArtworkUrl() : '';
+
+      const artwork = photoUrl
+        ? [{ src: photoUrl, ...(mimeType ? { type: mimeType } : {}) }]
+        : fallbackUrl
+        ? [{ src: fallbackUrl, sizes: '256x256', type: 'image/png' }]
+        : [];
+
+      try {
+        navigator.mediaSession.metadata = new window.MediaMetadata({
+          title: getSongTitle(currentSong),
+          artist: currentSong.artist?.trim() || getGenreLabel(currentSong),
+          album: activePlaylist ? activePlaylist.name : APP_TITLE,
+          artwork,
+        });
+      } catch {
+        // Ignore browsers without full MediaMetadata support
+      }
+    }
+  }, [currentSong, activePlaylist?.name, failedPhotoIds]);
+
+  // Sync Media Session Playback State
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = !currentSong
+        ? 'none'
+        : isPlaying
+        ? 'playing'
+        : 'paused';
+    } catch {}
+  }, [currentSong?.id, isPlaying]);
+
+  // Keep latest handlers in ref so lock-screen controls never go stale or flicker
+  mediaActionsRef.current = {
+    play: () => {
+      const el = getActiveMediaEl();
+      if (!el || !currentSong) return;
+      el.play().catch((err) => {
+        if (err?.name !== 'AbortError') {
+          showToast('Unable to start playback. Check Drive file sharing.');
+        }
+      });
+    },
+    pause: () => {
+      const el = getActiveMediaEl();
+      if (!el) return;
+      el.pause();
+    },
+    prev: () => handlePrev(),
+    next: () => handleNext(false),
+    seekTo: (details) => {
+      const el = getActiveMediaEl();
+      if (!el || typeof details?.seekTime !== 'number') return;
+      const maxDur = Number.isFinite(el.duration)
+        ? el.duration
+        : details.seekTime;
+      const targetTime = Math.max(0, Math.min(details.seekTime, maxDur));
+      if (details.fastSeek && typeof el.fastSeek === 'function') {
+        el.fastSeek(targetTime);
+      } else {
+        el.currentTime = targetTime;
+      }
+      setCurrentTime(targetTime);
+      syncMediaPositionState(el);
+    },
+    seekBackward: (details) => {
+      const el = getActiveMediaEl();
+      if (!el) return;
+      const offset = details?.seekOffset || 10;
+      const targetTime = Math.max(0, (el.currentTime || 0) - offset);
+      el.currentTime = targetTime;
+      setCurrentTime(targetTime);
+      syncMediaPositionState(el);
+    },
+    seekForward: (details) => {
+      const el = getActiveMediaEl();
+      if (!el) return;
+      const offset = details?.seekOffset || 10;
+      const maxDur = Number.isFinite(el.duration)
+        ? el.duration
+        : (el.currentTime || 0) + offset;
+      const targetTime = Math.min(maxDur, (el.currentTime || 0) + offset);
+      el.currentTime = targetTime;
+      setCurrentTime(targetTime);
+      syncMediaPositionState(el);
+    },
+    stop: () => {
+      const el = getActiveMediaEl();
+      if (!el) return;
+      el.pause();
+      el.currentTime = 0;
+      setCurrentTime(0);
+      setIsPlaying(false);
+    },
+  };
+
+  // Register Media Session Action Handlers for lock-screen / notification controls
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || !currentUser) return;
+    const actions = [
+      ['play', (d) => mediaActionsRef.current.play?.(d)],
+      ['pause', (d) => mediaActionsRef.current.pause?.(d)],
+      ['previoustrack', (d) => mediaActionsRef.current.prev?.(d)],
+      ['nexttrack', (d) => mediaActionsRef.current.next?.(d)],
+      ['seekto', (d) => mediaActionsRef.current.seekTo?.(d)],
+      ['seekbackward', (d) => mediaActionsRef.current.seekBackward?.(d)],
+      ['seekforward', (d) => mediaActionsRef.current.seekForward?.(d)],
+      ['stop', (d) => mediaActionsRef.current.stop?.(d)],
+    ];
+
+    actions.forEach(([action, handler]) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported action types on specific browsers
+      }
+    });
+
+    return () => {
+      actions.forEach(([action]) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, null);
+        } catch {}
+      });
+      try {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      } catch {}
+    };
+  }, [Boolean(currentUser)]);
 
   // --------------------------------------------------------------------------
   // ACTIONS PERSISTED TO APPS SCRIPT GATEKEEPER
@@ -911,6 +1250,57 @@ export default function App() {
   // --------------------------------------------------------------------------
   return (
     <div className="h-screen flex flex-col bg-[#F7FBF2] text-[#181D18] overflow-hidden select-none">
+      {/* PERSISTENT BACKGROUND AUDIO ELEMENT FOR .MP3 TRACKS */}
+      <audio
+        ref={audioRef}
+        preload="auto"
+        onLoadedMetadata={handleMediaLoaded}
+        onTimeUpdate={(e) => {
+          if (currentSong?.type === 'mp3') {
+            setCurrentTime(e.currentTarget.currentTime || 0);
+          }
+        }}
+        onPlay={(e) => {
+          if (currentSong?.type !== 'mp3') return;
+          setIsPlaying(true);
+          if ('mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
+          syncMediaPositionState(e.currentTarget);
+        }}
+        onPause={(e) => {
+          if (currentSong?.type !== 'mp3') return;
+          setIsPlaying(false);
+          if ('mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'paused';
+          }
+          syncMediaPositionState(e.currentTarget);
+        }}
+        onSeeked={(e) => {
+          if (currentSong?.type === 'mp3') {
+            syncMediaPositionState(e.currentTarget);
+          }
+        }}
+        onRateChange={(e) => {
+          if (currentSong?.type === 'mp3') {
+            syncMediaPositionState(e.currentTarget);
+          }
+        }}
+        onEnded={() => {
+          if (currentSong?.type === 'mp3') {
+            handleNext(true);
+          }
+        }}
+        onError={(e) => {
+          if (
+            currentSong?.type === 'mp3' &&
+            e.currentTarget.getAttribute('src')
+          ) {
+            showToast('Unable to stream this audio file from Google Drive.');
+          }
+        }}
+      />
+
       {/* MAIN ROW */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* DESKTOP LEFT NAVIGATION DRAWER */}
@@ -1608,7 +1998,7 @@ export default function App() {
                           <div className="relative aspect-video bg-black">
                             <video
                               key={currentSong.id}
-                              ref={mediaRef}
+                              ref={videoRef}
                               src={driveMediaUrl(currentSong.id)}
                               playsInline
                               preload="metadata"
@@ -1619,8 +2009,28 @@ export default function App() {
                                   e.currentTarget.currentTime || 0
                                 )
                               }
-                              onPlay={() => setIsPlaying(true)}
-                              onPause={() => setIsPlaying(false)}
+                              onPlay={(e) => {
+                                setIsPlaying(true);
+                                if ('mediaSession' in navigator) {
+                                  navigator.mediaSession.playbackState =
+                                    'playing';
+                                }
+                                syncMediaPositionState(e.currentTarget);
+                              }}
+                              onPause={(e) => {
+                                setIsPlaying(false);
+                                if ('mediaSession' in navigator) {
+                                  navigator.mediaSession.playbackState =
+                                    'paused';
+                                }
+                                syncMediaPositionState(e.currentTarget);
+                              }}
+                              onSeeked={(e) =>
+                                syncMediaPositionState(e.currentTarget)
+                              }
+                              onRateChange={(e) =>
+                                syncMediaPositionState(e.currentTarget)
+                              }
                               onEnded={() => handleNext(true)}
                               onError={() =>
                                 showToast(
@@ -1670,25 +2080,6 @@ export default function App() {
                       ) : (
                         /* MP3 STAGE (COMPANION "- photo" OR STYLIZED TEXT CARD FALLBACK) */
                         <>
-                          <audio
-                            key={currentSong.id}
-                            ref={mediaRef}
-                            src={driveMediaUrl(currentSong.id)}
-                            preload="metadata"
-                            onLoadedMetadata={handleMediaLoaded}
-                            onTimeUpdate={(e) =>
-                              setCurrentTime(e.currentTarget.currentTime || 0)
-                            }
-                            onPlay={() => setIsPlaying(true)}
-                            onPause={() => setIsPlaying(false)}
-                            onEnded={() => handleNext(true)}
-                            onError={() =>
-                              showToast(
-                                'Unable to stream this audio file from Google Drive.'
-                              )
-                            }
-                          />
-
                           {showPhoto ? (
                             <div className="p-5 bg-gradient-to-br from-[#F1F6EC] to-white flex flex-col sm:flex-row items-center gap-5">
                               <img
@@ -2116,7 +2507,11 @@ export default function App() {
             onChange={(e) => {
               const t = Number(e.target.value);
               setCurrentTime(t);
-              if (mediaRef.current) mediaRef.current.currentTime = t;
+              const el = getActiveMediaEl();
+              if (el) {
+                el.currentTime = t;
+                syncMediaPositionState(el);
+              }
             }}
             aria-label="Seek progress"
             className="flex-1 accent-[#146C2E] h-1.5 bg-[#C4EED0] rounded-lg cursor-pointer"
