@@ -17,6 +17,7 @@ const DRIVE_API_KEY = 'AIzaSyAO34cfGB6Z1ohPXFI52Omq84MPDE1dASs';
 const GAS_URL =
   'https://script.google.com/macros/s/AKfycbxhjTLHB31YXUwO7AOFHdwlMLBjru66CWATy7NppvteyM1VgDvlPONFZid2fyLbgirC/exec';
 const SESSION_TOKEN_KEY = 'bap_google_id_token';
+const LIBRARY_CACHE_KEY = 'bap_library_cache_v1';
 
 // ============================================================================
 // MATERIAL SYMBOLS (INLINE SVG ICONS)
@@ -181,12 +182,57 @@ const getGenreLabel = (song) =>
     ? song.folderPath.join(' / ')
     : 'Uncategorized';
 
-const isTokenFresh = (token) => {
+const decodeJwtPayload = (token) => {
   try {
-    const payload = JSON.parse(atob(token.split('.')[1]));
-    return Number(payload.exp || 0) * 1000 > Date.now() + 60000;
+    const base64Url = token.split('.')[1];
+    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(
+      base64.length + ((4 - (base64.length % 4)) % 4),
+      '='
+    );
+    return JSON.parse(atob(padded));
   } catch {
-    return false;
+    return null;
+  }
+};
+
+const isTokenFresh = (token) => {
+  const payload = decodeJwtPayload(token);
+  return Boolean(payload && Number(payload.exp || 0) * 1000 > Date.now() + 60000);
+};
+
+const decodeTokenEmail = (token) => {
+  const payload = decodeJwtPayload(token);
+  return String(payload?.email || '').trim().toLowerCase();
+};
+
+const loadLibraryCache = (expectedEmail) => {
+  if (!expectedEmail) return null;
+  try {
+    const raw = localStorage.getItem(LIBRARY_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      !parsed.user ||
+      String(parsed.email || '').trim().toLowerCase() !== expectedEmail
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+const saveLibraryCache = (data) => {
+  try {
+    localStorage.setItem(
+      LIBRARY_CACHE_KEY,
+      JSON.stringify({ ...data, cachedAt: Date.now() })
+    );
+  } catch {
+    // Ignore storage quota or private browsing errors
   }
 };
 
@@ -272,15 +318,30 @@ export default function App() {
     sessionStorage.removeItem(SESSION_TOKEN_KEY);
     return null;
   });
-  const [currentUser, setCurrentUser] = useState(null);
+
+  const initialCacheRef = useRef(undefined);
+  if (initialCacheRef.current === undefined) {
+    initialCacheRef.current = idToken
+      ? loadLibraryCache(decodeTokenEmail(idToken))
+      : null;
+  }
+  const initialCache = initialCacheRef.current;
+
+  const [currentUser, setCurrentUser] = useState(
+    () => initialCache?.user || null
+  );
   const [loadingSession, setLoadingSession] = useState(false);
   const [authError, setAuthError] = useState('');
 
   // Library & Database State
-  const [songs, setSongs] = useState([]);
-  const [playlists, setPlaylists] = useState([]);
-  const [adminUsers, setAdminUsers] = useState([]);
-  const [gcInfo, setGcInfo] = useState(null);
+  const [songs, setSongs] = useState(() => initialCache?.songs || []);
+  const [playlists, setPlaylists] = useState(
+    () => initialCache?.playlists || []
+  );
+  const [adminUsers, setAdminUsers] = useState(
+    () => initialCache?.adminUsers || []
+  );
+  const [gcInfo, setGcInfo] = useState(() => initialCache?.gcInfo || null);
   const [refreshing, setRefreshing] = useState(false);
 
   // Navigation & Filter State
@@ -293,7 +354,9 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
 
   // Playback State
-  const [currentSongId, setCurrentSongId] = useState(null);
+  const [currentSongId, setCurrentSongId] = useState(
+    () => initialCache?.songs?.[0]?.id || null
+  );
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -336,6 +399,19 @@ export default function App() {
     const t = setTimeout(() => setSnackbar(null), 3500);
     return () => clearTimeout(t);
   }, [snackbar]);
+
+  // Keep client-side instant-boot cache synchronized
+  useEffect(() => {
+    if (!currentUser?.email) return;
+    saveLibraryCache({
+      email: currentUser.email,
+      user: currentUser,
+      songs,
+      playlists,
+      adminUsers,
+      gcInfo,
+    });
+  }, [currentUser, songs, playlists, adminUsers, gcInfo]);
 
   // Close genre dropdown on outside click (desktop)
   useEffect(() => {
@@ -382,15 +458,34 @@ export default function App() {
   );
 
   // --------------------------------------------------------------------------
-  // INITIALIZE SESSION WHEN TOKEN IS AVAILABLE
+  // INITIALIZE SESSION (INSTANT CACHE HYDRATION + BACKGROUND SERVER SYNC)
   // --------------------------------------------------------------------------
   useEffect(() => {
     if (!idToken) return;
     let cancelled = false;
 
-    const loadSession = async () => {
+    const cached = loadLibraryCache(decodeTokenEmail(idToken));
+    if (cached) {
+      setCurrentUser((prev) => prev || cached.user);
+      setSongs((prev) => (prev.length > 0 ? prev : cached.songs || []));
+      setPlaylists((prev) =>
+        prev.length > 0 ? prev : cached.playlists || []
+      );
+      setAdminUsers((prev) =>
+        prev.length > 0 ? prev : cached.adminUsers || []
+      );
+      setGcInfo((prev) => prev || cached.gcInfo || null);
+      if (cached.songs && cached.songs.length > 0) {
+        setCurrentSongId((prev) => prev || cached.songs[0].id);
+      }
+      setLoadingSession(false);
+    } else {
       setLoadingSession(true);
+    }
+
+    const loadSession = async () => {
       setAuthError('');
+      if (cached) setRefreshing(true);
       try {
         const data = await callGatekeeper('init', {}, idToken);
         if (cancelled) return;
@@ -407,11 +502,16 @@ export default function App() {
           );
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !cached) {
           setAuthError(err.message || 'Unable to connect to the database.');
+        } else if (!cancelled && cached) {
+          showToast(err.message || 'Unable to sync latest library updates.');
         }
       } finally {
-        if (!cancelled) setLoadingSession(false);
+        if (!cancelled) {
+          setLoadingSession(false);
+          setRefreshing(false);
+        }
       }
     };
 
@@ -419,7 +519,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [idToken, callGatekeeper]);
+  }, [idToken, callGatekeeper, showToast]);
 
   // --------------------------------------------------------------------------
   // RENDER GOOGLE SIGN-IN BUTTON WHEN SIGNED OUT
@@ -481,10 +581,13 @@ export default function App() {
     }
     window.google?.accounts?.id?.disableAutoSelect();
     sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    localStorage.removeItem(LIBRARY_CACHE_KEY);
     setIdToken(null);
     setCurrentUser(null);
     setSongs([]);
     setPlaylists([]);
+    setAdminUsers([]);
+    setGcInfo(null);
     setIsPlaying(false);
     setCurrentSongId(null);
   };
